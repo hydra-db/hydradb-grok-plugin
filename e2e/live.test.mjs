@@ -8,11 +8,11 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 
 import { createApi, throwawayDatabaseName } from "./lib/api.mjs";
-import { HOST, NOTE_TITLE, sessionTitle, TRANSCRIPT_HEADING } from "./lib/host.mjs";
+import { adapterKey, HOST, NOTE_TITLE, sessionTitle, TRANSCRIPT_HEADING } from "./lib/host.mjs";
 import { expectCorrect } from "./lib/known.mjs";
 import { createResults } from "./lib/results.mjs";
-import { createSandbox, hookContext, hookInput, parseStdoutJson, PLUGIN_ROOT, runHook, writeTranscript } from "./lib/sandbox.mjs";
-import { coverageGaps, hookKeys, hookSpec } from "./lib/surface.mjs";
+import { createSandbox, hookContext, hookInput, parseStdoutJson, PLUGIN_ROOT, runAdapter, runAdapterTurn, runHook, runHostHook, writeTranscript } from "./lib/sandbox.mjs";
+import { coverageGaps, hookKeys, hookSpec, registeredHooks } from "./lib/surface.mjs";
 
 const LIVE = process.env.HYDRADB_E2E === "1";
 const BASE_URL = process.env.HYDRADB_E2E_BASE_URL;
@@ -37,9 +37,14 @@ const TEXT = {
   guide: `# Guide ${token("gd")}\n\nThe release train leaves on Thursdays at 09:00 UTC. Hotfixes ride the next train.\n`,
   gone: `# Scratch ${token("gn")}\n\nTemporary notes that the next sync removes.\n`,
   added: `# Added ${token("nw")}\n\nWritten by a Write tool call and synced by the PostToolUse hook.\n`,
-  memoryDoc: `# Memory doc ${token("md")}\n\nThe staging cluster restarts every Sunday at 02:00 UTC.\n`
+  memoryDoc: `# Memory doc ${token("md")}\n\nThe staging cluster restarts every Sunday at 02:00 UTC.\n`,
+  hostPrompt: `Which region hosts the ${token("hf")} audit log bucket for this project?`,
+  hostReply: `The ${token("hf")} audit log bucket lives in eu-west-1 with a 400 day retention rule.`,
+  hostDoc: `# Host flow ${token("hd")}\n\nSynced by the SessionStart hook the host registers.\n`,
+  hostEdit: `# Edited ${token("he")}\n\nWritten by the agent and synced by the edit hook the host registers.\n`
 };
 const SESSION_ID = `live-${run}`;
+const HOST_FLOW_SESSION = `${SESSION_ID}-host`;
 
 const api = LIVE && BASE_URL && API_KEY ? createApi({ baseUrl: BASE_URL, apiKey: API_KEY }) : null;
 const results = createResults({ surface: "plugin", host: HOST.id, version: VERSION, baseUrl: BASE_URL || "", database: GIVEN_DATABASE });
@@ -173,6 +178,24 @@ async function seedEverything(database) {
   await memws.writeFile("CLAUDE.md", TEXT.memoryDoc);
   runs.syncAlias = await memws.run(["sync-workspace", "--json"]);
   runs.reindexAlias = await memws.run(["reindex", "--json", "--force"]);
+
+  // One session through the hooks this host registers, run with the host's own stdin and
+  // working directory, and no others.
+  const hostFlow = await createSandbox("hostflow", { ...settings, HYDRADB_CAPTURE_MODE: "turn" });
+  seed.sandboxes.hostFlow = hostFlow;
+  // Its own file names, so no seed lookup by title can pick up what this session stores.
+  await hostFlow.writeFile("docs/host-flow.md", TEXT.hostDoc);
+  runs.hostFlow = [];
+  if (HOST.adapter) {
+    runs.hostFlow = await runAdapterTurn(hostFlow, HOST_FLOW_SESSION, { prompt: TEXT.hostPrompt, reply: TEXT.hostReply, editPath: "docs/edited.md", content: TEXT.hostEdit });
+  }
+  for (const subcommand of HOST.adapter ? [] : ["session-start", "session-sync-hook", "user-prompt-submit", "post-tool-use", "stop"]) {
+    const hook = registeredHooks().find((entry) => entry.subcommand === subcommand);
+    if (!hook) continue;
+    const filePath = subcommand === "post-tool-use" ? await hostFlow.writeFile("docs/edited.md", TEXT.hostEdit) : "";
+    runs.hostFlow.push(await runHostHook(hostFlow, hook, HOST_FLOW_SESSION, { prompt: TEXT.hostPrompt, reply: TEXT.hostReply, filePath, content: TEXT.hostEdit }));
+  }
+  runs.hostFlowState = await hostFlow.state();
 
   const memoryTitles = [NOTE_TITLE, sessionTitle(SESSION_ID), "CLAUDE.md"];
   const knowledgeTitles = ["CLAUDE.md", "docs/guide.md", "notes/gone.md", "docs/new.md"];
@@ -414,6 +437,41 @@ scenario("capture.stop.turn", {}, async () => {
   assert.ok(content.includes("Tuesday afternoon"), "the captured turn lost the assistant reply");
 });
 
+// The scenarios above run every engine hook, registered or not, with Claude Code's stdin. These
+// run only what the host itself runs for a session, so a host that never sends what the engine
+// needs cannot pass with the suite's help.
+const hostFlowRan = () => seed.runs.hostFlow?.map((result) => result.hook).join(", ") || "none";
+const hostFlowTracked = () => Object.values(seed.runs.hostFlowState?.files || {}).map((file) => file.relPath);
+// A host that registers nothing running a step has no flow to check for it.
+function hostFlowScenario(id, subcommand, options, body) {
+  if (registeredHooks().some((hook) => hook.subcommand === subcommand)) scenario(id, { ...options, finding: HOST.known[id] }, body);
+  else skipScenario(id, `${HOST.name} registers nothing that runs ${subcommand}`);
+}
+
+hostFlowScenario("capture.host_flow", "stop", { covers: HOST.adapter ? HOST.adapter.turn.map(adapterKey) : [] }, async () => {
+  for (const step of seed.runs.hostFlow) assert.ok(!step.error, `${step.hook} threw: ${step.error}`);
+  const session = seed.runs.hostFlowState?.sessions?.[HOST_FLOW_SESSION] || {};
+  assert.ok(session.lastCaptureHash, `a turn through the hooks ${HOST.name} registers (${hostFlowRan()}) captured nothing`);
+  const id = await poll("the host-flow turn to be listed", async () =>
+    (await api.listSources(seed.database, "memory")).find((item) => item.memory_id?.startsWith(`claude-turn:${HOST_FLOW_SESSION}:`))?.memory_id
+  );
+  const inspected = await poll("the host-flow turn to be readable", async () => {
+    const response = await api.inspect(seed.database, id);
+    return response.status === 200 ? response : null;
+  }, { timeoutMs: 120000 });
+  const content = JSON.stringify(inspected.body.data.content);
+  assert.ok(content.includes(token("hf")), "the captured turn does not hold the conversation");
+  assert.ok(content.includes("eu-west-1"), "the captured turn lost the assistant reply");
+});
+
+hostFlowScenario("sync.host_flow", "session-sync-hook", {}, () => {
+  assert.ok(hostFlowTracked().includes("docs/host-flow.md"), `the SessionStart hooks ${HOST.name} registers (${hostFlowRan()}) did not store the project's docs/host-flow.md; tracked: ${hostFlowTracked().slice(0, 4).join(", ") || "nothing"}`);
+});
+
+hostFlowScenario("edit.host_flow", "post-tool-use", {}, () => {
+  assert.ok(hostFlowTracked().includes("docs/edited.md"), `the edit hook ${HOST.name} registers (${hostFlowRan()}) did not store the edited file; tracked: ${hostFlowTracked().slice(0, 4).join(", ") || "nothing"}`);
+});
+
 scenario("ingest.session", { covers: ["cmd:ingest --session"] }, () => {
   const result = seed.runs.saveSession;
   assert.equal(result.code, 0, result.stderr);
@@ -551,6 +609,21 @@ scenario("delete.item", {}, async () => {
   assert.ok(!remaining.includes("notes/gone.md"), "the deleted file is still listed");
   assert.ok(remaining.includes("docs/guide.md"), "the delete removed a file it should have kept");
 });
+
+// Prompt-time recall is the shim's job: each path the host takes to recall (HOST.adapter.recall)
+// must hand the host the stored note whole.
+if (HOST.adapter) {
+  scenario("adapter.recall", { covers: HOST.adapter.recall.flat().map(adapterKey) }, async () => {
+    for (const fires of HOST.adapter.recall) {
+      const prompt = `When can the payments service deploy, per ${token("pay")}?`;
+      const run = await runAdapter(seed.sandboxes.notes, fires.map((fire) => ({ fire, data: { sessionId: `${SESSION_ID}-a`, prompt } })));
+      assertNoKey(run);
+      for (const step of run.output.steps) assert.ok(!step.error, `${step.fire} threw: ${step.error}`);
+      const context = run.output.steps.map((step) => step.result?.context || "").join("\n");
+      assert.ok(context.includes(TEXT.note), `${fires.join(" then ")} handed the host no context with the stored note: ${JSON.stringify(context.slice(0, 160))}`);
+    }
+  });
+}
 
 test("surface.completeness", { skip: LIVE ? false : "HYDRADB_E2E is not 1" }, () => {
   const { missing, stale } = coverageGaps(covered, EXCLUDED);
