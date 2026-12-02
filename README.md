@@ -67,6 +67,11 @@ headers. The MCP server needs the `/mcp` path and the `X-HydraDB-Database` heade
 Without the header, it rejects every request with `400 Missing Hydra DB database`. The
 plugin already gives automatic recall, so MCP is optional here.
 
+## HydraDB API
+
+The plugin calls the HydraDB v2 API. For the API reference, see
+[docs.hydradb.com/api-reference/v2](https://docs.hydradb.com/api-reference/v2).
+
 ## License
 
 Apache-2.0 - Copyright (c) 2026 HydraDB
