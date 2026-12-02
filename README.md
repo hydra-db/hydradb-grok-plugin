@@ -62,10 +62,13 @@ as written, and replaces them with the environment values when it loads the conf
 key does not go into `~/.grok/config.toml`.
 
 You can also put `grok-mcp.snippet.json` in a project `.mcp.json` file, which Grok Build
-also reads. For a custom connector at `grok.com/connectors`, use the same URL and
+also reads. Grok Build starts a project `.mcp.json` server only after you trust the
+folder (accept the trust prompt, or run `grok --trust` in the folder once). For a custom connector at `grok.com/connectors`, use the same URL and
 headers. The MCP server needs the `/mcp` path and the `X-HydraDB-Database` header.
-Without the header, it rejects every request with `400 Missing Hydra DB database`. The
-plugin already gives automatic recall, so MCP is optional here.
+Without the header, it rejects every request with `400 Missing Hydra DB database`.
+
+Grok Build does not add prompt-hook context to the model context, so the plugin
+cannot recall on its own in Grok Build. Use MCP (or the `/query` skill) for recall.
 
 ## HydraDB API
 
