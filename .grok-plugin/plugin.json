@@ -1,6 +1,6 @@
 {
   "name": "hydradb",
-  "description": "Automatic long-term memory for Grok Build via HydraDB: prompt-time recall, workspace sync, and conversation capture.",
+  "description": "Long-term memory for Grok Build via HydraDB: conversation capture, workspace sync, and recall with /query.",
   "version": "1.1.0",
   "author": {
     "name": "HydraDB",
