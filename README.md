@@ -29,6 +29,9 @@ is not automatic in Grok Build. To get recall:
 - Or add the HydraDB MCP server (see [MCP alternative](#mcp-alternative)). Then the
   agent can call `hydradb_query` when it needs context.
 
+The recall hook still queries HydraDB on each prompt (about 2 seconds), and Grok
+discards the result. To skip it, set `HYDRADB_AUTO_RECALL=false`. `/query` still works.
+
 Grok Build also ignores the `async` field of a hook, so the workspace sync hooks run
 until they finish (time limit 120 seconds).
 
@@ -76,6 +79,20 @@ show it. Use the commands above.
 
 Config keys, environment overrides, and capture/search/ingest modes are identical
 to the other HydraDB plugins - see `config.example.json`.
+
+## Data and network
+
+The plugin calls only the HydraDB API (`https://api.hydradb.com`, or the URL in
+`HYDRADB_BASE_URL`) with your `HYDRADB_API_KEY`. It sends:
+
+- Each prompt, as the recall query (not when `HYDRADB_AUTO_RECALL=false`).
+- Each completed turn (your prompt and the visible agent reply), as a session memory.
+- The Markdown files of the workspace (`CLAUDE.md`, `**/*.md`, `**/*.mdx`; not `.git`,
+  `node_modules` or build folders), at most 25 files for each sync. To stop this, set
+  `HYDRADB_AUTO_INGEST=false`.
+
+Before it sends a prompt or a turn, the plugin replaces text that looks like a
+credential with `[REDACTED:...]`.
 
 ## MCP alternative
 
