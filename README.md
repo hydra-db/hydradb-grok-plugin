@@ -21,14 +21,14 @@ auto-recall, not just MCP tools.
 ## Prerequisites
 
 - Node.js >= 18
-- A HydraDB account: API key + tenant ID ([hydradb.com](https://hydradb.com))
+- A HydraDB account: API key + database ([hydradb.com](https://hydradb.com))
 - Grok Build installed
 
 ## Install
 
 ```bash
 export HYDRADB_API_KEY="your-api-key"
-export HYDRADB_DATABASE="your-tenant-id"
+export HYDRADB_DATABASE="your-database"
 ```
 
 Install the plugin in Grok Build (from a local checkout, or once listed, via the
