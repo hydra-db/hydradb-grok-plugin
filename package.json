@@ -27,7 +27,6 @@
     "scripts",
     "tests/openapi-query.test.mjs",
     "tests/engine.test.mjs",
-    "hydradb-api-info",
     "grok-mcp.snippet.json",
     "config.example.json",
     ".hydradb-plugin.json.example",
