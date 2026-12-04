@@ -38,14 +38,14 @@ until they finish (time limit 120 seconds).
 ## Prerequisites
 
 - Node.js >= 18
-- A HydraDB account: API key + tenant ID ([hydradb.com](https://hydradb.com))
+- A HydraDB account: API key + database ([hydradb.com](https://hydradb.com))
 - Grok Build installed
 
 ## Install
 
 ```bash
 export HYDRADB_API_KEY="your-api-key"
-export HYDRADB_DATABASE="your-tenant-id"
+export HYDRADB_DATABASE="your-database"
 ```
 
 Set these variables in the shell where you start `grok`. The plugin hooks read them.
