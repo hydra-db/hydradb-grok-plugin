@@ -49,9 +49,31 @@ to the other HydraDB plugins - see `config.example.json`.
 ## MCP alternative
 
 If you only want pull-style recall (agent-invoked tools), skip the plugin and add
-the MCP server instead: `grok mcp add hydradb --url https://mcp.hydradb.com`, or a
-custom connector at `grok.com/connectors` (see `grok-mcp.snippet.json`). The plugin
-already gives automatic recall, so MCP is optional here.
+the MCP server instead:
+
+```bash
+grok mcp add --transport http hydradb https://mcp.hydradb.com/mcp \
+  --header 'Authorization: Bearer ${HYDRADB_API_KEY}' \
+  --header 'X-HydraDB-Database: ${HYDRADB_DATABASE}'
+```
+
+Keep the single quotes. Then Grok stores `${HYDRADB_API_KEY}` and `${HYDRADB_DATABASE}`
+as written, and replaces them with the environment values when it loads the config. Your
+key does not go into `~/.grok/config.toml`.
+
+You can also put `grok-mcp.snippet.json` in a project `.mcp.json` file, which Grok Build
+also reads. Grok Build starts a project `.mcp.json` server only after you trust the
+folder (accept the trust prompt, or run `grok --trust` in the folder once). For a custom connector at `grok.com/connectors`, use the same URL and
+headers. The MCP server needs the `/mcp` path and the `X-HydraDB-Database` header.
+Without the header, it rejects every request with `400 Missing Hydra DB database`.
+
+Grok Build does not add prompt-hook context to the model context, so the plugin
+cannot recall on its own in Grok Build. Use MCP (or the `/query` skill) for recall.
+
+## HydraDB API
+
+The plugin calls the HydraDB v2 API. For the API reference, see
+[docs.hydradb.com/api-reference/v2](https://docs.hydradb.com/api-reference/v2).
 
 ## License
 
