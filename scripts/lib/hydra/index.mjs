@@ -11,6 +11,7 @@
 // budgets, and send API-Version: 2 (the SDK does this).
 
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { HydraDBClient, HydraDBError, HydraDBTimeoutError } from "../../vendor/hydradb-sdk.mjs";
 import { redactSecrets, registerSecret } from "../sanitize.mjs";
 
@@ -163,7 +164,7 @@ function requireResult(label, data, isResult) {
     return data;
   }
   throw new HydraWrapperError(
-    redactSecrets(`${label} returned a response that is not a HydraDB result: ${coerceBody(data).slice(0, 300)}`)
+    `${label} returned a response that is not a HydraDB result: ${redactSecrets(coerceBody(data)).slice(0, 300)}`
   );
 }
 
@@ -339,13 +340,26 @@ export function createHydraWrapper({
         ...(args.graphContext != null ? { graphContext: args.graphContext } : {})
       };
       const envelope = await call("/query", timeoutMs, () => client.query(request, requestOptions(timeoutMs)));
+      if (isEnvelopeSuccessFalse(envelope)) {
+        const message = redactSecrets(coerceBody(envelope.error ?? envelope.message)).slice(0, 300);
+        throw new HydraWrapperError(`/query failed: ${message || "the server reported failure"}`);
+      }
+      const metaWarnings = snakeCaseKeys(envelope?.meta?.warnings);
       const data = requireResult(
         "/query",
         unwrapAndNormalize(envelope),
-        (data) => Array.isArray(data.chunks) || data.chunks === null
+        (data) => Array.isArray(data.chunks) || data.chunks === null ||
+          typeof data.llm_prompt === "string" || data.tabular_data != null || Array.isArray(data.temporal_facts) ||
+          Array.isArray(data.warnings) || (envelope?.success === true && Array.isArray(metaWarnings) && metaWarnings.length > 0)
       );
-      const warnings = snakeCaseKeys(envelope?.meta?.warnings);
-      return warnings != null ? { ...data, warnings: data.warnings ?? warnings } : data;
+      const warnings = [];
+      for (const list of [data.warnings, metaWarnings]) {
+        if (!Array.isArray(list)) continue;
+        for (const warning of list) {
+          if (!warnings.some((earlier) => isDeepStrictEqual(earlier, warning))) warnings.push(warning);
+        }
+      }
+      return warnings.length ? { ...data, warnings } : data;
     },
 
     async ingest(args = {}, opts = {}) {

@@ -67,7 +67,7 @@ export const DEFAULTS = {
   ingestionMode: "memory",
   recallMode: "fast",
   graphContext: true,
-  maxContextChars: 7000,
+  maxContextChars: null,
   maxMemoryResults: 6,
   maxKnowledgeResults: 4,
   requestTimeoutMs: 15000,
@@ -140,15 +140,21 @@ const ENV_ALIASES = {
 };
 
 const warnedEnvAliases = new Set();
+export const LEGACY_CONTEXT_CHARS = 7000;
+let envAliasNoticeBytes = 0;
+
+export function recallDiagnosticBytes() {
+  return envAliasNoticeBytes;
+}
 
 function warnEnvAliasOnce(deprecatedName, canonicalName) {
   if (warnedEnvAliases.has(deprecatedName)) {
     return;
   }
   warnedEnvAliases.add(deprecatedName);
-  process.stderr.write(
-    `[hydradb] ${deprecatedName} is deprecated; use ${canonicalName} instead.\n`
-  );
+  const notice = `[hydradb] ${deprecatedName} is deprecated; use ${canonicalName} instead.\n`;
+  envAliasNoticeBytes += Buffer.byteLength(notice);
+  process.stderr.write(notice);
 }
 
 // Returns the value of the canonical env var, or the first set deprecated alias
@@ -318,6 +324,21 @@ function parseEnvNumber(name) {
   return Number.isNaN(parsed) ? undefined : parsed;
 }
 
+function resolveContextLimit(fileValue, errors) {
+  const env = process.env.HYDRADB_MAX_CONTEXT_CHARS?.trim();
+  const number = Number(env);
+  const envLimit = env
+    ? parseNumber(Number.isFinite(number) ? number : NaN, undefined, errors, "maxContextChars", { min: 512 })
+    : undefined;
+  return envLimit ?? parseNumber(
+    fileValue === Infinity ? NaN : fileValue,
+    env || fileValue != null ? LEGACY_CONTEXT_CHARS : DEFAULTS.maxContextChars,
+    errors,
+    "maxContextChars",
+    { min: 512 }
+  );
+}
+
 function applyKnownKeys(baseConfig, incoming, sourceLabel, errors) {
   const next = { ...baseConfig };
 
@@ -383,7 +404,6 @@ export async function loadConfig(cwd, dataDir) {
     autoIngest: parseEnvBoolean("HYDRADB_AUTO_INGEST", errors),
     graphContext: parseEnvBoolean("HYDRADB_GRAPH_CONTEXT", errors),
     debug: parseEnvBoolean("HYDRADB_DEBUG", errors),
-    maxContextChars: parseEnvNumber("HYDRADB_MAX_CONTEXT_CHARS"),
     maxMemoryResults: parseEnvNumber("HYDRADB_MAX_MEMORY_RESULTS"),
     maxKnowledgeResults: parseEnvNumber("HYDRADB_MAX_KNOWLEDGE_RESULTS"),
     requestTimeoutMs: parseEnvNumber("HYDRADB_REQUEST_TIMEOUT_MS"),
@@ -453,13 +473,7 @@ export async function loadConfig(cwd, dataDir) {
     ),
     recallMode: merged.recallMode === "thinking" ? "thinking" : "fast",
     graphContext: parseBoolean(merged.graphContext, DEFAULTS.graphContext, errors, "graphContext"),
-    maxContextChars: parseNumber(
-      merged.maxContextChars,
-      DEFAULTS.maxContextChars,
-      errors,
-      "maxContextChars",
-      { min: 512 }
-    ),
+    maxContextChars: resolveContextLimit(merged.maxContextChars, errors),
     maxMemoryResults: parseNumber(
       merged.maxMemoryResults,
       DEFAULTS.maxMemoryResults,

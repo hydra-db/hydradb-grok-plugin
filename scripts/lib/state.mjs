@@ -106,7 +106,7 @@ function mergeSession(previous, next) {
 }
 
 export async function ensureDataDir(dataDir) {
-  await fs.mkdir(dataDir, { recursive: true });
+  await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
 }
 
 // What each state object held when readState returned it. writeState sends only the sessions,
@@ -413,9 +413,18 @@ async function mergeAndWrite(dataDir, statePath, state, removedFilePaths) {
   }
   next.lastSessionId = next.lastSessionId || "";
 
-  const tempPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tempPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-  await fs.rename(tempPath, statePath);
+  const tempPath = `${statePath}.${crypto.randomUUID()}.tmp`;
+  const tempFile = await fs.open(tempPath, "wx", 0o600);
+  try {
+    try {
+      await tempFile.writeFile(`${JSON.stringify(next, null, 2)}\n`, "utf8");
+    } finally {
+      await tempFile.close();
+    }
+    await fs.rename(tempPath, statePath);
+  } finally {
+    await fs.unlink(tempPath).catch(() => {});
+  }
   // What this writer just saved is its new baseline.
   loadedSnapshots.set(state, snapshotOf(state));
 }

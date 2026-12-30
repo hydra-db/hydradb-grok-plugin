@@ -6,9 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { formatStatus, loadConfig, noApiKeyMessage, PROJECT_CONFIG_FILES } from "./lib/config.mjs";
+import { formatStatus, LEGACY_CONTEXT_CHARS, loadConfig, noApiKeyMessage, PROJECT_CONFIG_FILES, recallDiagnosticBytes } from "./lib/config.mjs";
 import { HOST } from "./lib/host.mjs";
-import { buildHydraContextBlock } from "./lib/context-format.mjs";
+import { buildHydraContextBlock, hasServerRecall } from "./lib/context-format.mjs";
+import { readRecallPage, renderRecallBlock } from "./lib/recall-output.mjs";
 import {
   combineRecallErrors,
   DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
@@ -100,23 +101,21 @@ function emitJson(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
 }
 
-function emitHookContext(hookEventName, additionalContext) {
-  // Cursor reads a flat { additional_context } field; Claude/Codex read the
-  // nested hookSpecificOutput shape. Only sessionStart/postToolUse can inject on
-  // Cursor, so any other event emits nothing there.
+function hookContextPayload(hookEventName, additionalContext) {
   if (process.env.HYDRADB_HOOK_FORMAT === "cursor") {
-    if (additionalContext) {
-      emitJson({ additional_context: additionalContext });
-    }
-    return;
+    return additionalContext ? { additional_context: additionalContext } : undefined;
   }
-
-  emitJson({
+  return {
     hookSpecificOutput: {
       hookEventName,
       additionalContext
     }
-  });
+  };
+}
+
+function emitHookContext(hookEventName, additionalContext) {
+  const payload = hookContextPayload(hookEventName, additionalContext);
+  if (payload) emitJson(payload);
 }
 
 async function appendDebugLog(dataDir, enabled, event, payload) {
@@ -616,13 +615,18 @@ async function handleUserPromptSubmit() {
   }
 
   const recall = await performRecall(client, configResult.config, prompt);
+  const configErrors = configResult.errors.map(redactSecrets);
 
-  const additionalContext = buildHydraContextBlock({
+  const additionalContext = await renderRecallBlock({
     query: prompt,
-    memory: recall.memory,
-    knowledge: recall.knowledge,
-    errors: recall.errors,
-    maxContextChars: configResult.config.maxContextChars
+    ...recall,
+    configErrors,
+    fallbackChunkChars: 700,
+    maxContextChars: configResult.config.maxContextChars ??
+      (hasServerRecall(recall.memory) || hasServerRecall(recall.knowledge) ? null : LEGACY_CONTEXT_CHARS)
+  }, {
+    dataDir,
+    fitsOutput: (block) => Buffer.byteLength(`${JSON.stringify(hookContextPayload("UserPromptSubmit", block))}\n`) <= HOST.hookCaptureBytes
   });
 
   state.lastRecall = {
@@ -638,6 +642,7 @@ async function handleUserPromptSubmit() {
     knowledgeGraphPathCount:
       recall.knowledge.graphContext?.queryPathsDetailed?.length || recall.knowledge.queryPaths.length,
     errors: recall.errors,
+    ...(configErrors.length ? { configErrors } : {}),
     additionalContext,
     updatedAt: now
   };
@@ -788,6 +793,7 @@ function usage() {
       "  node scripts/plugin.mjs post-tool-use",
       "  node scripts/plugin.mjs stop",
       "  node scripts/plugin.mjs query [--json] <query>",
+      "  node scripts/plugin.mjs recall-page <file> [byte-offset]",
       "  node scripts/plugin.mjs ingest [--json] [--force]            (sync workspace)",
       "  node scripts/plugin.mjs ingest --note [--json] <text>        (store a memory)",
       "  node scripts/plugin.mjs ingest --session [--json] [id]       (upsert session)",
@@ -818,7 +824,7 @@ function formatStatusText(summary) {
     `ingestionMode: ${summary.resolvedConfig.ingestionMode}`,
     `recallMode: ${summary.resolvedConfig.recallMode}`,
     `graphContext: ${summary.resolvedConfig.graphContext}`,
-    `maxContextChars: ${summary.resolvedConfig.maxContextChars}`,
+    `maxContextChars: ${summary.resolvedConfig.maxContextChars ?? "not set"}`,
     `requestTimeoutMs: ${summary.resolvedConfig.requestTimeoutMs}`,
     `writeTimeoutMs: ${summary.resolvedConfig.writeTimeoutMs}`,
     `maxMemoryCharsPerChunk: ${summary.resolvedConfig.maxMemoryCharsPerChunk}`,
@@ -987,67 +993,51 @@ async function handleSaveSession(args) {
   );
 }
 
-function renderRecallText(result) {
-  const lines = [];
-
-  if (result.searchMode === "memory" || result.searchMode === "both") {
-    lines.push("Memories:");
-    if (result.memory.chunks.length) {
-      for (const chunk of result.memory.chunks) {
-        lines.push(`- ${chunk.title || "Memory"}: ${chunk.text}`);
-      }
-    } else {
-      lines.push("- none");
-    }
-  }
-
-  if (result.searchMode === "both") {
-    lines.push("");
-  }
-
-  if (result.searchMode === "knowledge" || result.searchMode === "both") {
-    lines.push("Knowledge:");
-    if (result.knowledge.chunks.length) {
-      for (const chunk of result.knowledge.chunks) {
-        lines.push(`- ${chunk.title || "Knowledge"}: ${chunk.text}`);
-      }
-    } else {
-      lines.push("- none");
-    }
-  }
-
-  if (result.errors.length) {
-    lines.push("");
-    lines.push(`errors: ${result.errors.join(" | ")}`);
-  }
-
-  return lines.join("\n");
-}
-
 async function handleRecall(args, commandName = "recall") {
-  const jsonMode = args.includes("--json");
-  const rawQuery = args.filter((arg) => arg !== "--json").join(" ").trim();
-  const query = redactSecrets(rawQuery).trim();
-  if (!query) {
+  const endOfFlags = args.indexOf("--");
+  const leadingArgs = endOfFlags < 0 ? args : args.slice(0, endOfFlags);
+  const jsonMode = leadingArgs.includes("--json");
+  const rawQuery = [...leadingArgs.filter((arg) => arg !== "--json"), ...(endOfFlags < 0 ? [] : args.slice(endOfFlags + 1))].join(" ").trim();
+  if (!rawQuery) {
     throw new Error(`${commandName} requires a query`);
   }
 
   const runtime = await getRuntime();
+  const query = redactSecrets(rawQuery).trim();
+  const configErrors = runtime.configResult.errors.map(redactSecrets);
   if (!runtime.client) {
-    throw notConfiguredError(runtime);
+    const error = notConfiguredError(runtime);
+    if (configErrors.length) error.message += `\nconfig-notes: ${configErrors.join(" | ")}`;
+    throw error;
   }
 
   const payload = {
     query,
-    ...(await performRecall(runtime.client, runtime.configResult.config, query))
+    ...(await performRecall(runtime.client, runtime.configResult.config, query)),
+    ...(configErrors.length ? { configErrors } : {})
   };
 
   if (jsonMode) {
-    emitJson(payload);
+    const additionalContext = buildHydraContextBlock(payload);
+    emitJson(additionalContext ? { ...payload, additionalContext } : payload);
     return;
   }
 
-  process.stdout.write(`${renderRecallText(payload)}\n`);
+  const diagnosticBytes = recallDiagnosticBytes() + Buffer.byteLength(deprecationNotice(commandName));
+  const block = await renderRecallBlock(payload, {
+    dataDir: runtime.dataDir,
+    fitsOutput: (text) => Buffer.byteLength(`${text}\n`) + diagnosticBytes <= HOST.bashOutputBytes
+  });
+  process.stdout.write(`${block || "No HydraDB results found."}\n`);
+}
+
+async function handleRecallPage(args) {
+  const [file, offset = "0", ...rest] = args;
+  if (!file || !/^\d+$/.test(offset) || rest.length) {
+    throw new Error("recall-page requires an overflow file and an optional byte offset");
+  }
+  const dataDir = await fallbackDataDir(process.cwd());
+  process.stdout.write(await readRecallPage(dataDir, file, Number(offset)));
 }
 
 async function handleSyncWorkspace(args) {
@@ -1114,18 +1104,17 @@ const DEPRECATED_COMMANDS = {
   reindex: "ingest"
 };
 
-function warnDeprecatedCommand(name) {
-  process.stderr.write(
-    `[hydradb] "${name}" is deprecated; use "${DEPRECATED_COMMANDS[name]}" instead.\n`
-  );
+function deprecationNotice(name) {
+  return Object.prototype.hasOwnProperty.call(DEPRECATED_COMMANDS, name)
+    ? `[hydradb] "${name}" is deprecated; use "${DEPRECATED_COMMANDS[name]}" instead.\n`
+    : "";
 }
 
 async function main() {
   const [, , command, ...args] = process.argv;
 
-  if (command && Object.prototype.hasOwnProperty.call(DEPRECATED_COMMANDS, command)) {
-    warnDeprecatedCommand(command);
-  }
+  const deprecation = deprecationNotice(command);
+  if (deprecation) process.stderr.write(deprecation);
 
   switch (command) {
     case "session-start":
@@ -1146,6 +1135,9 @@ async function main() {
     // Canonical user-facing commands.
     case "query":
       await handleRecall(args, "query");
+      return;
+    case "recall-page":
+      await handleRecallPage(args);
       return;
     case "ingest":
       await handleIngest(args);

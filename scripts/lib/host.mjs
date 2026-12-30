@@ -11,5 +11,7 @@ export const HOST = Object.freeze({
   envPrefix: "",
   // The `--agent` id for `npx @hydradb/setup init`, printed in the no-API-key setup choice.
   // "generic" where the setup tool has no id for this host.
-  setupAgent: "generic"
+  setupAgent: "generic",
+  bashOutputBytes: 20_000,
+  hookCaptureBytes: 1_048_576
 });
