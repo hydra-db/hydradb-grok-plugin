@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, test } from "node:test";
 
@@ -124,8 +125,8 @@ const DRIVERS = [
     async outcome(sb, run) {
       assertCommandBounded(run);
       assert.equal(run.code, 0);
-      const errors = /^errors: (.*)$/m.exec(run.stdout)?.[1] || "";
-      return { failure: errors, found: /^Memories:\n- none$/m.test(run.stdout) ? 0 : 1 };
+      const errors = /^note: recall was unavailable \((.*)\)$/m.exec(run.stdout)?.[1] || "";
+      return { failure: errors, found: /^=== MEMORY CONTEXT ===$/m.test(run.stdout) ? 1 : 0 };
     }
   },
   {
@@ -367,7 +368,9 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
       assert.match(run.stderr, /"search" is deprecated; use "query"/);
     } },
     { key: "alias:recall", run: (sb) => sb.run(["recall", "--json", "deploy"]), check: (run, sim) => {
-      assert.ok(parseStdoutJson(run.stdout).memory.chunks.length > 0);
+      const payload = parseStdoutJson(run.stdout);
+      assert.ok(payload.memory.chunks.length > 0);
+      assert.ok(payload.additionalContext.includes(FIXTURES.families.query.ok_memory.body.data.llm_prompt.trim()));
       assert.match(run.stderr, /"recall" is deprecated; use "query"/);
     } },
     { key: "alias:remember", run: (sb) => sb.run(["remember", "Standups", "moved", "to", "ten."]), check: (run, sim) => {
@@ -425,10 +428,122 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
       const json = parseStdoutJson((await sb.run(["query", "--json", "ledger certificate"])).stdout);
       assert.equal(json.memory.chunks[0].text, stored, "query --json changed the stored text");
       const text = (await sb.run(["query", "ledger certificate"])).stdout;
-      assert.ok(text.includes(`: ${stored}\n`), "query changed the stored text");
+      assert.ok(text.includes(`\nChunk 1\nSource: ${recorded.source_title}\n${stored}\n`), "query did not show the exact titled text");
       const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "w1", "When does the ledger certificate rotate?"));
       assertHookContract("user-prompt-submit", hook);
-      assert.ok(hookContext(parseStdoutJson(hook.stdout)).includes(`\n${stored}\n`), "the injected context changed the stored text");
+      assert.ok(hookContext(parseStdoutJson(hook.stdout)).includes(`\nChunk 1\nSource: ${recorded.source_title}\n${stored}\n`), "the hook did not show the exact titled text");
+    })
+  );
+
+  for (const width of [900, 1700]) {
+    for (const surface of ["hook", "plain", "json"]) {
+      test(`full server recall: ${surface}, 12 results of ${width} characters`, async () =>
+        isolated("full-recall", { HYDRADB_MAX_MEMORY_RESULTS: "12" }, async ({ sim, sb }) => {
+          const decision = "Prompt-only decision: use the Tuesday handoff.";
+          const chunks = Array.from({ length: 12 }, (_, i) => {
+            const tail = `end-of-result-${i + 1}!`;
+            return { id: `memory-${i + 1}`, chunk_content: "x".repeat(width - tail.length) + tail };
+          });
+          const rendered = chunks.map((chunk, i) =>
+            `### ${i + 1}. Decision ${i + 1}\n- **Relevance:** 0.72\n- **Id:** ${chunk.id}\n\n**Original content:**\n${chunk.chunk_content}`
+          );
+          const llmPrompt = `${decision}\n\n## Results\n\nThe chunks retrieved for this query, ranked by relevance to it.\n\n${rendered.join("\n\n")}`;
+          sim.setQueryEnvelope("memory", { data: { chunks, llm_prompt: llmPrompt } });
+          const q = "ledger handoff";
+          const run = surface === "hook"
+            ? await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "full", q))
+            : await sb.run(["query", ...(surface === "json" ? ["--json"] : []), q]);
+          assert.equal(run.code, 0, run.stderr);
+          const json = surface === "plain" ? null : parseStdoutJson(run.stdout);
+          const context = surface === "hook" ? hookContext(json) : surface === "json" ? json.additionalContext : run.stdout;
+          assert.ok(context?.includes(decision), `${surface}: ${context?.length ?? 0} context characters, decision lost`);
+          assert.match(context, /^<hydradb-context>\n[\s\S]*\n<\/hydradb-context>\n?$/);
+          assert.ok(context.includes(rendered[0]), "first result was shortened");
+          if (surface === "plain" && width === 1700) {
+            assert.ok(Buffer.byteLength(run.stdout) <= 20_000);
+            assert.ok(context.includes(rendered[9]), "a complete result that fits was omitted");
+            assert.ok(!context.includes("### 12. Decision 12"), "last result was shown partially");
+            const file = /read the whole text in (.+)\]$/m.exec(context)?.[1];
+            assert.ok(file, "the overflow path was not reported");
+            assert.equal(path.dirname(file), path.join(sb.dataDir, "recall"));
+            assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+            assert.equal((await fs.stat(path.dirname(file))).mode & 0o777, 0o700);
+            assert.ok((await fs.readFile(file, "utf8")).includes(llmPrompt), "overflow text lost or changed results");
+          } else {
+            assert.ok(context.includes(llmPrompt), "server text was not retained whole");
+          }
+          if (surface === "json") {
+            assert.equal(json.memory.chunks.length, 12);
+            assert.ok(json.memory.chunks[0].text.length <= 1200);
+          }
+        })
+      );
+    }
+  }
+
+  test("partial recall includes the backend failure, warnings and invalid config without hiding the healthy result", async () =>
+    isolated("partial-recall", { HYDRADB_SEARCH_MODE: "both", HYDRADB_MAX_CONTEXT_CHARS: "Infinity" }, async ({ sim, sb }) => {
+      sim.setQueryEnvelope("memory", { success: false, error: { message: "memory backend failed" }, data: { chunks: [] } });
+      sim.setQueryEnvelope("knowledge", {
+        data: { llm_prompt: "Safe workspace fact.", warnings: [{ code: "DATA_WARNING" }] },
+        meta: { warnings: [{ code: "META_WARNING" }] }
+      });
+      const plain = (await sb.run(["query", "--", "--json"])).stdout;
+      assert.equal(sim.requests.at(-1).json.query, "--json");
+      const json = parseStdoutJson((await sb.run(["query", "--json", "q"])).stdout);
+      const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "partial", "q"));
+      const recorded = parseStdoutJson((await sb.run(["last-recall", "--json"])).stdout);
+      for (const block of [plain, json.additionalContext, hookContext(parseStdoutJson(hook.stdout))]) {
+        assert.match(block, /^note: part of recall was unavailable .*memory backend failed/m);
+        assert.match(block, /^config-notes: maxContextChars must be a number$/m);
+        assert.match(block, /DATA_WARNING.*META_WARNING/);
+        assert.match(block, /^Safe workspace fact\.$/m);
+      }
+      assert.equal(json.errors.length, 1);
+      assert.deepEqual(json.configErrors, ["maxContextChars must be a number"]);
+      assert.deepEqual(recorded.configErrors, json.configErrors);
+    })
+  );
+
+  test("recall overflow ignores transcript paths and refuses symlinked output folders", async () =>
+    isolated("unsafe-recall-output", { HYDRADB_MAX_CONTEXT_CHARS: "512" }, async ({ sim, sb }) => {
+      const unrelated = path.join(sb.workspace, "unrelated");
+      await fs.mkdir(unrelated);
+      const transcript = path.join(unrelated, "transcript.jsonl");
+      await fs.writeFile(transcript, "unchanged\n");
+      await fs.symlink(unrelated, path.join(sb.dataDir, "recall"));
+      sim.setQueryEnvelope("memory", { data: { chunks: [], llm_prompt: "Safe stored text. ".repeat(100) } });
+      const input = { ...hookInput.userPromptSubmit(sb, "overflow", "q"), transcript_path: transcript };
+      const hook = await runHook(sb, "user-prompt-submit", input);
+      assertHookContract("user-prompt-submit", hook);
+      const block = hookContext(parseStdoutJson(hook.stdout));
+      assert.match(block, /\[omitted: .*use query --json for the whole text\]/);
+      assert.ok(block.length <= 512);
+      assert.deepEqual(await fs.readdir(unrelated), ["transcript.jsonl"]);
+      assert.equal(await fs.readFile(transcript, "utf8"), "unchanged\n");
+      const json = parseStdoutJson((await sb.run(["query", "--json", "q"])).stdout);
+      assert.ok(json.additionalContext.includes("Safe stored text. ".repeat(100).trim()));
+    })
+  );
+
+  test("the Bash byte budget keeps multibyte overflow whole in the Read file", async () =>
+    isolated("utf8-overflow", {}, async ({ sim, sb }) => {
+      const chunks = Array.from({ length: 4 }, (_, i) => ({
+        id: `unicode-${i + 1}`,
+        text: "🙂".repeat(1400) + ` unicode result ${i + 1} tail`
+      }));
+      const rendered = chunks.map((chunk, i) =>
+        `### ${i + 1}. Unicode ${i + 1}\n- **Relevance:** 0.72\n- **Id:** ${chunk.id}\n\n**Original content:**\n${chunk.text}`);
+      const llm_prompt = rendered.join("\n\n");
+      assert.ok(llm_prompt.length < 20_000 && Buffer.byteLength(llm_prompt) > 20_000);
+      sim.setQueryEnvelope("memory", { data: { chunks, llm_prompt } });
+      const plain = (await sb.run(["query", "q"])).stdout;
+      assert.ok(Buffer.byteLength(plain) <= 20_000);
+      assert.ok(rendered.slice(0, 3).every((part) => plain.includes(part)));
+      assert.doesNotMatch(plain, /### 4\. Unicode 4|\uFFFD/u);
+      const file = /read the whole text in (.+)\]$/m.exec(plain)?.[1];
+      assert.ok(file);
+      assert.ok((await fs.readFile(file, "utf8")).includes(llm_prompt));
     })
   );
 
@@ -452,10 +567,13 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
       assertHookContract("user-prompt-submit", hook);
       const context = hookContext(parseStdoutJson(hook.stdout));
       assert.ok(context.length <= 1200, `block is ${context.length} characters`);
-      const chunkCut = /\[truncated: (\d+) more characters; source memory-1\]/.exec(context);
-      assert.ok(chunkCut, "the 700 character chunk cap cut the note and the block does not say so");
-      // Chunk 2 is cut by the block cap and chunk 3 never starts.
-      assert.match(context, /\nChunk 2\n[\s\S]* \[truncated: \d+ more characters, 1 more result not shown; query HydraDB for the rest\]\n<\/hydradb-context>$/);
+      assert.doesNotMatch(context, /^Chunk \d+$/m, "an oversized chunk was shown partially");
+      const file = /\[omitted: 3 results(?: and \d+ other parts?)?; read the whole text in (.+)\]/.exec(context)?.[1];
+      assert.ok(file, "the cap omitted chunks without a way to read them whole");
+      const whole = await fs.readFile(file, "utf8");
+      for (let n = 1; n <= 3; n += 1) {
+        assert.ok(whole.includes(`\nChunk ${n}\nSource: ${recorded.source_title}\n${stored}\n`));
+      }
     })
   );
 

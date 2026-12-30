@@ -65,7 +65,9 @@ function okResponse(family, request, overrides) {
     if (overrides.queryChunks?.[kind]) {
       response.body.data.chunks = overrides.queryChunks[kind];
       response.body.data.sources = [];
+      delete response.body.data.llm_prompt;
     }
+    Object.assign(response.body, overrides.queryEnvelope?.[kind]);
     return response;
   }
   if (family === "ingest") {
@@ -92,6 +94,7 @@ function emptyListResponse(family, request) {
   if (family === "query") {
     data.chunks = [];
     data.sources = [];
+    delete data.llm_prompt;
   } else {
     data.results = [];
     data.success_count = 0;
@@ -212,6 +215,9 @@ export async function startSimulator({ slowMs = 3500 } = {}) {
     /** Serve these chunks for good queries of one kind ("memory" or "knowledge"). */
     setQueryChunks(kind, chunks) {
       overrides.queryChunks = { ...(overrides.queryChunks || {}), [kind]: chunks };
+    },
+    setQueryEnvelope(kind, envelope) {
+      overrides.queryEnvelope = { ...(overrides.queryEnvelope || {}), [kind]: envelope };
     },
     clear() {
       requests.length = 0;

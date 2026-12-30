@@ -32,6 +32,15 @@ is not automatic in Grok Build. To get recall:
 The recall hook still queries HydraDB on each prompt (about 2 seconds), and Grok
 discards the result. To skip it, set `HYDRADB_AUTO_RECALL=false`. `/query` still works.
 
+The query and auto-recall skills use the plain query output, which wraps HydraDB's
+server-rendered recall in `<hydradb-context>` after redaction. When it exceeds Grok's
+default 20,000-byte Bash output budget, the plugin shows complete ranked results
+that fit and points to a private text file with the full safe block. The agent can
+open that file with Read, subject to Grok's usual Bash and Read permissions.
+These files are cleaned up on subsequent overflows
+after seven days. For scripts, `query --json` keeps the structured fields and
+includes the unbounded safe block in `additionalContext` when there is context.
+
 Grok Build also ignores the `async` field of a hook, so the workspace sync hooks run
 until they finish (time limit 120 seconds).
 
@@ -77,8 +86,10 @@ show it. Use the commands above.
 
 ## Configuration
 
-Config keys, environment overrides, and capture/search/ingest modes are identical
-to the other HydraDB plugins - see `config.example.json`.
+See `config.example.json` for capture, search, and ingestion settings. There is
+no default plugin character cap on the server-rendered text. An explicit
+`maxContextChars` (or `HYDRADB_MAX_CONTEXT_CHARS`) still limits the hook's inline
+block. The query skills instead use the Bash byte budget.
 
 ## Data and network
 
