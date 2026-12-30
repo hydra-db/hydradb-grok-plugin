@@ -6,10 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { formatStatus, loadConfig, noApiKeyMessage, PROJECT_CONFIG_FILES } from "./lib/config.mjs";
+import { formatStatus, LEGACY_CONTEXT_CHARS, loadConfig, noApiKeyMessage, PROJECT_CONFIG_FILES, recallDiagnosticBytes } from "./lib/config.mjs";
 import { HOST } from "./lib/host.mjs";
-import { buildHydraContextBlock } from "./lib/context-format.mjs";
-import { renderRecallBlock } from "./lib/recall-output.mjs";
+import { buildHydraContextBlock, hasServerRecall } from "./lib/context-format.mjs";
+import { readRecallPage, renderRecallBlock } from "./lib/recall-output.mjs";
 import {
   combineRecallErrors,
   DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
@@ -621,7 +621,9 @@ async function handleUserPromptSubmit() {
     query: prompt,
     ...recall,
     configErrors,
-    maxContextChars: configResult.config.maxContextChars
+    fallbackChunkChars: 700,
+    maxContextChars: configResult.config.maxContextChars ??
+      (hasServerRecall(recall.memory) || hasServerRecall(recall.knowledge) ? null : LEGACY_CONTEXT_CHARS)
   }, {
     dataDir,
     fitsOutput: (block) => Buffer.byteLength(`${JSON.stringify(hookContextPayload("UserPromptSubmit", block))}\n`) <= HOST.hookCaptureBytes
@@ -791,6 +793,7 @@ function usage() {
       "  node scripts/plugin.mjs post-tool-use",
       "  node scripts/plugin.mjs stop",
       "  node scripts/plugin.mjs query [--json] <query>",
+      "  node scripts/plugin.mjs recall-page <file> [byte-offset]",
       "  node scripts/plugin.mjs ingest [--json] [--force]            (sync workspace)",
       "  node scripts/plugin.mjs ingest --note [--json] <text>        (store a memory)",
       "  node scripts/plugin.mjs ingest --session [--json] [id]       (upsert session)",
@@ -995,12 +998,12 @@ async function handleRecall(args, commandName = "recall") {
   const leadingArgs = endOfFlags < 0 ? args : args.slice(0, endOfFlags);
   const jsonMode = leadingArgs.includes("--json");
   const rawQuery = [...leadingArgs.filter((arg) => arg !== "--json"), ...(endOfFlags < 0 ? [] : args.slice(endOfFlags + 1))].join(" ").trim();
-  const query = redactSecrets(rawQuery).trim();
-  if (!query) {
+  if (!rawQuery) {
     throw new Error(`${commandName} requires a query`);
   }
 
   const runtime = await getRuntime();
+  const query = redactSecrets(rawQuery).trim();
   const configErrors = runtime.configResult.errors.map(redactSecrets);
   if (!runtime.client) {
     const error = notConfiguredError(runtime);
@@ -1020,11 +1023,21 @@ async function handleRecall(args, commandName = "recall") {
     return;
   }
 
+  const diagnosticBytes = recallDiagnosticBytes() + Buffer.byteLength(deprecationNotice(commandName));
   const block = await renderRecallBlock(payload, {
     dataDir: runtime.dataDir,
-    fitsOutput: (text) => Buffer.byteLength(`${text}\n`) <= HOST.bashOutputBytes
+    fitsOutput: (text) => Buffer.byteLength(`${text}\n`) + diagnosticBytes <= HOST.bashOutputBytes
   });
   process.stdout.write(`${block || "No HydraDB results found."}\n`);
+}
+
+async function handleRecallPage(args) {
+  const [file, offset = "0", ...rest] = args;
+  if (!file || !/^\d+$/.test(offset) || rest.length) {
+    throw new Error("recall-page requires an overflow file and an optional byte offset");
+  }
+  const dataDir = await fallbackDataDir(process.cwd());
+  process.stdout.write(await readRecallPage(dataDir, file, Number(offset)));
 }
 
 async function handleSyncWorkspace(args) {
@@ -1091,18 +1104,17 @@ const DEPRECATED_COMMANDS = {
   reindex: "ingest"
 };
 
-function warnDeprecatedCommand(name) {
-  process.stderr.write(
-    `[hydradb] "${name}" is deprecated; use "${DEPRECATED_COMMANDS[name]}" instead.\n`
-  );
+function deprecationNotice(name) {
+  return Object.prototype.hasOwnProperty.call(DEPRECATED_COMMANDS, name)
+    ? `[hydradb] "${name}" is deprecated; use "${DEPRECATED_COMMANDS[name]}" instead.\n`
+    : "";
 }
 
 async function main() {
   const [, , command, ...args] = process.argv;
 
-  if (command && Object.prototype.hasOwnProperty.call(DEPRECATED_COMMANDS, command)) {
-    warnDeprecatedCommand(command);
-  }
+  const deprecation = deprecationNotice(command);
+  if (deprecation) process.stderr.write(deprecation);
 
   switch (command) {
     case "session-start":
@@ -1123,6 +1135,9 @@ async function main() {
     // Canonical user-facing commands.
     case "query":
       await handleRecall(args, "query");
+      return;
+    case "recall-page":
+      await handleRecallPage(args);
       return;
     case "ingest":
       await handleIngest(args);

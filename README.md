@@ -37,6 +37,10 @@ server-rendered recall in `<hydradb-context>` after redaction. When it exceeds G
 default 20,000-byte Bash output budget, the plugin shows complete ranked results
 that fit and points to a private text file with the full safe block. The agent can
 open that file with Read, subject to Grok's usual Bash and Read permissions.
+If Read cannot return an oversized single line, run
+`node /path/to/plugin/scripts/plugin.mjs recall-page /path/to/recall-file.txt 0`
+from the same workspace and follow the reported byte offsets. This command only
+reads private recall files and returns at most 7,000 UTF-8 bytes per call.
 These files are cleaned up on subsequent overflows
 after seven days. For scripts, `query --json` keeps the structured fields and
 includes the unbounded safe block in `additionalContext` when there is context.

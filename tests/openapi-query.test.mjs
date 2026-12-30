@@ -262,3 +262,17 @@ test("a stored section lookalike does not make the stored result divisible", () 
   assert.ok(block.includes(serverResult(2, "Second result survives.")));
   assert.doesNotMatch(block, /still the first result|## Related facts/);
 });
+
+test("a section lookalike in enriched content stays with its omitted result", () => {
+  const first = "rank-one note";
+  const next = "The best complete result that fits.";
+  const enriched = `**Enriched content:**\n${"extra ".repeat(500)}\n\n## Related facts\n\nFacts from the knowledge graph\n\nStill part of the first result.`;
+  const memory = normalizeRetrievalResponse({
+    chunks: [{ id: "note-1", chunk_content: first }, { id: "note-2", chunk_content: next }],
+    llm_prompt: `${serverResult(1, first)}\n\n${enriched}\n\n${serverResult(2, next)}`
+  });
+  const block = buildHydraContextBlock({ query: "q", memory, maxContextChars: 900 });
+  assert.ok(block.includes(serverResult(2, next)));
+  assert.doesNotMatch(block, /rank-one note|Still part of the first result|## Related facts/);
+  assert.match(block, /\[omitted: 1 result; /);
+});

@@ -407,7 +407,7 @@ scenario("recall.caps.chunk", {}, async () => {
   assertTitledRecall(context, NOTE_TITLE, TEXT.long);
 });
 
-scenario("recall.caps.block", {}, async () => {
+scenario("recall.caps.block", { covers: ["cmd:recall-page"] }, async () => {
   const { notes } = seed.sandboxes;
   const result = await runHook(
     notes,
@@ -422,6 +422,14 @@ scenario("recall.caps.block", {}, async () => {
   const shown = (context.match(/^(?:Chunk \d+$|### R?\d+\. )/gm) || []).length;
   assert.ok(lastRecall.memoryCount > shown, "the block cap did not cut anything; the scenario needs more recalled text");
   assert.match(context, /truncated|omitted|more results|\d+ more/i, `the block shows ${shown} of ${lastRecall.memoryCount} recalled chunks and does not say so`);
+  const file = /read the whole text in (.+)\]$/m.exec(context)?.[1];
+  assert.ok(file, "the block cap did not provide an overflow file");
+  const page = await notes.run(["recall-page", file]);
+  assert.equal(page.code, 0, page.stderr);
+  assertNoKey(page);
+  const end = /^\[HydraDB recall bytes 0-(\d+) of /.exec(page.stdout)?.[1];
+  assert.ok(end);
+  assert.equal(page.stdout.slice(page.stdout.indexOf("\n") + 1), fs.readFileSync(file).subarray(0, Number(end) + 1).toString("utf8"));
 });
 
 scenario("capture.stop.session", { covers: hookKeys("stop") }, async () => {

@@ -547,6 +547,124 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
     })
   );
 
+  test("fallback keeps legacy previews and sanitizes credential-labelled Markdown before cutting", async () =>
+    isolated("fallback-table", {}, async ({ sim, sb }) => {
+      const visibleTable = "| Owner | API key |\n|---|---|\n| team-a | short-dummy |\n";
+      const stored = `Safe opening.\n\n${visibleTable}\n${"x".repeat(770)}\n\n${visibleTable.replace("short-dummy", "late-dummy")}\n${"y".repeat(1000)}\nUnsafe to pass the old preview tail.`;
+      sim.setQueryEnvelope("memory", { data: { chunks: [{ id: "fallback", source_title: "Fallback title", text: stored }] } });
+      const plain = (await sb.run(["query", "q"])).stdout;
+      const json = parseStdoutJson((await sb.run(["query", "--json", "q"])).stdout);
+      const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "fallback", "q"));
+      const block = hookContext(parseStdoutJson(hook.stdout));
+      for (const text of [plain, JSON.stringify(json), block]) {
+        assert.doesNotMatch(text, /short-dummy|late-dummy|Unsafe to pass the old preview tail/);
+        assert.match(text, /team-a \| \[REDACTED\] \|/);
+      }
+      for (const [text, limit] of [[json.memory.chunks[0].text, 1200], [plain, 1200], [block, 700]]) {
+        const preview = /Chunk 1\nSource: Fallback title\n([\s\S]*?)\n---/.exec(text)?.[1] ?? text;
+        assert.ok(preview.length <= limit);
+        assert.match(preview, /\[truncated: \d+ more characters; source fallback\]$/);
+      }
+    })
+  );
+
+  test("configured credentials are removed before CLI queries reach HydraDB or output", async () =>
+    isolated("credential-query", { HYDRADB_API_KEY: "configuredlocaltestvalue" }, async ({ sim, sb }) => {
+      for (const args of [[], ["--json"]]) {
+        const run = await sb.run(["query", ...args, "recall configuredlocaltestvalue and a safe fact"]);
+        assert.equal(run.code, 0, run.stderr);
+        assert.doesNotMatch(run.stdout + run.stderr, /configuredlocaltestvalue/);
+        assert.match(run.stdout, /recall \[REDACTED:credential\] and a safe fact/);
+        assert.equal(sim.requests.at(-1).json.query, "recall [REDACTED:credential] and a safe fact");
+      }
+    })
+  );
+
+  test("legacy diagnostics fit in the same Bash budget as recall stdout", async () =>
+    isolated("legacy-budget", {}, async ({ sim, sb }) => {
+      delete sb.settings.HYDRADB_DATABASE;
+      sb.settings.HYDRADB_TENANT_ID = "sim-db";
+      const chunks = [{ id: "first", text: "x".repeat(12000) }, { id: "second", text: "y".repeat(7000) }];
+      const makePrompt = (tailSize) => [
+        `### 1. First\n- **Relevance:** 0.72\n- **Id:** first\n\n${chunks[0].text}\n\nFirst tail.`,
+        `### 2. Second\n- **Relevance:** 0.72\n- **Id:** second\n\n${chunks[1].text}${"y".repeat(tailSize)}\n\nSecond tail.`
+      ].join("\n\n");
+      sim.setQueryEnvelope("memory", { data: { chunks, llm_prompt: makePrompt(0) } });
+      const json = parseStdoutJson((await sb.run(["query", "--json", "q"])).stdout);
+      sim.setQueryEnvelope("memory", { data: { chunks, llm_prompt: makePrompt(20_000 - Buffer.byteLength(json.additionalContext + "\n")) } });
+      for (const command of ["query", "recall"]) {
+        const run = await sb.run([command, "q"]);
+        assert.equal(run.code, 0, run.stderr);
+        assert.match(run.stderr, /HYDRADB_TENANT_ID is deprecated/);
+        assert.ok(Buffer.byteLength(run.stdout + run.stderr) <= 20_000);
+        assert.match(run.stdout, /First tail\./);
+        assert.doesNotMatch(run.stdout, /Second tail\./);
+        assert.match(run.stdout, /\[omitted: 1 result; read the whole text in/);
+      }
+    })
+  );
+
+  test("blank or invalid max context environment settings preserve valid file limits", async () =>
+    isolated("context-limit", {}, async ({ sb }) => {
+      await sb.writeFile(".hydradb-plugin.json", JSON.stringify({ maxContextChars: 1234 }));
+      for (const cap of ["", "   ", "nope", "Infinity", "12", "512"]) {
+        const status = parseStdoutJson((await sb.run(["doctor", "--json"], { env: { HYDRADB_MAX_CONTEXT_CHARS: cap } })).stdout);
+        assert.equal(status.resolvedConfig.maxContextChars, cap === "512" ? 512 : 1234);
+        assert.equal(status.errors.some((error) => error.startsWith("maxContextChars")), Boolean(cap.trim() && cap !== "512"));
+      }
+      await sb.removeFile(".hydradb-plugin.json");
+      const status = parseStdoutJson((await sb.run(["doctor", "--json"], { env: { HYDRADB_MAX_CONTEXT_CHARS: "nope" } })).stdout);
+      assert.equal(status.resolvedConfig.maxContextChars, 7000);
+      assert.ok(status.errors.includes("maxContextChars must be a number"));
+    })
+  );
+
+  test("recall-page recovers every byte of an oversized single line and refuses other paths", async () =>
+    isolated("recall-pages", {}, async ({ sim, sb }) => {
+      const content = `${"🙂".repeat(30000)} final marker.`;
+      sim.setQueryEnvelope("memory", { data: { chunks: [], llm_prompt: content } });
+      const plain = (await sb.run(["query", "q"])).stdout;
+      const file = /read the whole text in (.+)\]$/m.exec(plain)?.[1];
+      assert.ok(file);
+      const recovered = [];
+      let offset = 0;
+      for (let page = 0; page < 24; page += 1) {
+        const run = await sb.run(["recall-page", file, String(offset)]);
+        assert.equal(run.code, 0, run.stderr);
+        assert.ok(Buffer.byteLength(run.stdout + run.stderr) < 20_000);
+        const end = run.stdout.indexOf("\n");
+        const header = run.stdout.slice(0, end);
+        const text = run.stdout.slice(end + 1);
+        assert.ok(!text.includes("\uFFFD"));
+        assert.match(header, new RegExp(`^\\[HydraDB recall bytes ${offset}-`));
+        recovered.push(text);
+        const nextOffset = /next byte offset: (\d+)/.exec(header)?.[1];
+        if (!nextOffset) {
+          assert.match(header, /end of file/);
+          break;
+        }
+        assert.equal(Number(nextOffset), offset + Buffer.byteLength(text));
+        offset = Number(nextOffset);
+      }
+      const whole = await fs.readFile(file, "utf8");
+      assert.equal(recovered.join(""), whole);
+      assert.ok(whole.includes(content));
+      const unaligned = await sb.run(["recall-page", file, String(Buffer.byteLength(whole.split("🙂", 1)[0]) + 1)]);
+      assert.notEqual(unaligned.code, 0);
+      assert.match(unaligned.stderr, /not at a UTF-8 boundary/);
+      const outside = await sb.writeFile(path.basename(file), "unrelated plaintext");
+      const rejected = await sb.run(["recall-page", outside]);
+      assert.notEqual(rejected.code, 0);
+      assert.doesNotMatch(rejected.stdout + rejected.stderr, /unrelated plaintext/);
+      const symlink = path.join(path.dirname(file), "hydradb-recall-00000000-0000-0000-0000-000000000000.txt");
+      await fs.symlink(outside, symlink);
+      const link = await sb.run(["recall-page", symlink]);
+      assert.notEqual(link.code, 0);
+      assert.doesNotMatch(link.stdout + link.stderr, /unrelated plaintext/);
+      covered.add("cmd:recall-page");
+    })
+  );
+
   test("recall output marks what the caps cut", async () =>
     isolated("caps", { HYDRADB_MAX_CONTEXT_CHARS: "1200" }, async ({ sim, sb }) => {
       const stored = Array.from({ length: 40 }, (_, i) => `Step ${i + 1} of the ledger cutover was verified.`).join(" ");
@@ -567,12 +685,17 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
       assertHookContract("user-prompt-submit", hook);
       const context = hookContext(parseStdoutJson(hook.stdout));
       assert.ok(context.length <= 1200, `block is ${context.length} characters`);
-      assert.doesNotMatch(context, /^Chunk \d+$/m, "an oversized chunk was shown partially");
-      const file = /\[omitted: 3 results(?: and \d+ other parts?)?; read the whole text in (.+)\]/.exec(context)?.[1];
+      assert.match(context, /^Chunk 1$/m, "the best legacy preview should fit");
+      assert.doesNotMatch(context, /^Chunk [23]$/m, "the other previews do not fit");
+      const file = /\[omitted: 2 results(?: and \d+ other parts?)?; read the whole text in (.+)\]/.exec(context)?.[1];
       assert.ok(file, "the cap omitted chunks without a way to read them whole");
       const whole = await fs.readFile(file, "utf8");
       for (let n = 1; n <= 3; n += 1) {
-        assert.ok(whole.includes(`\nChunk ${n}\nSource: ${recorded.source_title}\n${stored}\n`));
+        const preview = new RegExp(`\\nChunk ${n}\\nSource: ${recorded.source_title}\\n([^\\n]+)`).exec(whole)?.[1];
+        assert.ok(preview && preview.length <= 700);
+        const match = marker(preview);
+        assert.ok(match && stored.startsWith(match[1]));
+        assert.equal(match[1].length + Number(match[2]), stored.length);
       }
     })
   );

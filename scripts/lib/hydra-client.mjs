@@ -295,14 +295,14 @@ function sanitizeAdditionalContextMap(value) {
         );
         const chunkContent = trimText(
           redactSecrets(
-            unwrapAppKnowledgeEnvelope(
+            redactPromptTables(unwrapAppKnowledgeEnvelope(
               entry.chunk_content ||
                 entry.chunk_text ||
                 entry.text ||
                 entry.content?.text ||
                 entry.content ||
                 ""
-            )
+            ))
           )
         );
 
@@ -365,8 +365,8 @@ function extractDetailedQueryPaths(response) {
 // out; `textLength` is the stored text's length, so a later, smaller cut can count from it.
 const CHUNK_TEXT_CHARS = 1200;
 
-function normalizeChunk(chunk) {
-  const stored = redactPartialPrivateKey(redactSecrets(extractChunkText(chunk))).trim();
+function normalizeChunk(chunk, records) {
+  const stored = redactPartialPrivateKey(redactSecrets(redactPromptTables(extractChunkText(chunk), records))).trim();
   const sourceId = redactSecrets(chunk?.source_id || chunk?.id || "");
   const result = {
     title: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
@@ -494,7 +494,9 @@ function normalizeLlmPrompt(response, chunks) {
 // is otherwise kept verbatim - it still tolerates the many v1 field spellings.
 export function normalizeRetrievalResponse(response) {
   const rawChunks = response?.chunks || response?.results || response?.context || [];
-  const allChunks = Array.isArray(rawChunks) ? rawChunks.map(normalizeChunk) : [];
+  const allChunks = Array.isArray(rawChunks)
+    ? rawChunks.map((chunk) => normalizeChunk(chunk, response.tabular_data?.records))
+    : [];
   const chunks = allChunks.filter((chunk) => chunk.text);
 
   const graphContext = {
